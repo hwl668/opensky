@@ -72,7 +72,7 @@ function loadBar(options = {}) {
     document: {
       getElementById: get,
       querySelector: () => null,
-      createElement: (tag) => element(tag),
+      createElement: (tag) => options.createElement?.(tag) ?? element(tag),
     },
     screen: { availHeight: 900 },
     getComputedStyle: () => ({ font: "14px sans-serif" }),
@@ -151,6 +151,190 @@ function loadBar(options = {}) {
     submit: () => get("command").onsubmit({ preventDefault() {} }),
   };
 }
+
+function videoBar() {
+  const video = { videoWidth: 8, videoHeight: 4, async play() {} };
+  const pixels = new Uint8ClampedArray(8 * 4 * 4);
+  const counts = { draws: 0, reads: 0, encodes: 0 };
+  const jpeg = () =>
+    "data:image/jpeg;base64," + Buffer.from(pixels).toString("base64");
+  const context = {
+    measureText: () => ({ width: 12 }),
+    drawImage() {
+      counts.draws++;
+    },
+    getImageData() {
+      counts.reads++;
+      if (context.fail) throw Error("readback unavailable");
+      return { data: pixels.slice() };
+    },
+  };
+  const canvas = {
+    getContext: () => context,
+    toDataURL(type, quality) {
+      if (!type) return "data:image/png;base64,AA==";
+      assert.equal(type, "image/jpeg");
+      assert.equal(quality, 0.78);
+      counts.encodes++;
+      if (context.encodeError) throw Error("encoding unavailable");
+      if (context.empty) return "data:,";
+      return jpeg();
+    },
+  };
+  const { ui, sent } = loadBar({
+    createElement: (tag) =>
+      tag === "canvas" ? canvas : tag === "video" ? video : undefined,
+    getDisplayMedia: async () => ({
+      getVideoTracks: () => [{}],
+      getTracks: () => [],
+    }),
+  });
+  let id = 0;
+  async function sample(kind = "idleFrame") {
+    await ui("media", {
+      kind,
+      id: ++id,
+      arg: kind === "crop" ? { x: 0, y: 0, w: 500, h: 500 } : undefined,
+    });
+    assert.deepEqual(sent.pop(), [
+      "result",
+      id,
+      kind === "crop" ? "data:image/png;base64,AA==" : jpeg(),
+    ]);
+  }
+  return { sample, ui, sent, video, pixels, counts, context };
+}
+
+test("idle Gemini video skips redundant encodes without hiding transient changes", async () => {
+  const { sample, pixels, counts } = videoBar();
+  for (let i = 0; i < 12; i++) await sample();
+  assert.deepEqual(counts, { draws: 12, reads: 10, encodes: 3 });
+  // A corner digit, slider, or a one-sample status light matters too.
+  for (const index of [pixels.length - 1, 0, 52, 64]) {
+    pixels[index] = 255;
+    await sample();
+    pixels[index] = 0;
+    await sample();
+    for (let i = 0; i < 4; i++) await sample();
+  }
+});
+
+test("a one-sample alert needs one encode and its dismissal needs none", async () => {
+  const { sample, pixels, counts } = videoBar();
+  for (let i = 0; i < 5; i++) await sample();
+  for (let i = 1; i <= 4; i++) {
+    pixels[pixels.length - 1] = i;
+    await sample();
+    pixels[pixels.length - 1] = 0;
+    await sample();
+    assert.equal(counts.encodes, 3 + i);
+  }
+});
+
+test("an isolated change only needs one encode before reuse resumes", async () => {
+  const { sample, pixels, counts } = videoBar();
+  for (let i = 0; i < 5; i++) await sample();
+  for (let i = 1; i <= 3; i++) {
+    pixels[0] = i;
+    await sample();
+    await sample();
+    assert.equal(counts.encodes, 3 + i);
+  }
+  // Once the picture changes continuously, stop reading pixels.
+  for (let i = 4; i < 8; i++) {
+    pixels[0] = i;
+    await sample();
+  }
+  const reads = counts.reads;
+  pixels[0] = 8;
+  await sample();
+  assert.equal(counts.reads, reads);
+});
+
+test("releasing a display while video starts cannot restore idle pixels", async () => {
+  const { ui, video, counts, sent } = videoBar();
+  const started = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  video.play = () => {
+    started.resolve();
+    return resume.promise;
+  };
+  const pending = ui("media", { id: 7, kind: "idleFrame" });
+  await started.promise;
+  await ui("release");
+  resume.resolve();
+  await pending;
+  assert.deepEqual(sent.pop(), ["result", 7, null, "Cancelled"]);
+  assert.equal(counts.draws, 0);
+});
+
+test("an empty canvas result never becomes a reference", async () => {
+  const { sample, ui, sent, pixels, context } = videoBar();
+  for (let i = 0; i < 5; i++) await sample();
+  pixels[0] = 1;
+  context.empty = true;
+  await ui("media", { id: 7, kind: "idleFrame" });
+  assert.deepEqual(sent.pop(), ["result", 7, "data:,"]);
+  context.empty = false;
+  await sample();
+});
+
+test("a failed encode cannot leave a cached picture for the next sample", async () => {
+  const { sample, ui, sent, pixels, counts, context } = videoBar();
+  for (let i = 0; i < 5; i++) await sample();
+  context.encodeError = true;
+  pixels[0] = 1;
+  await ui("media", { id: 7, kind: "idleFrame" });
+  assert.deepEqual(sent.pop(), ["result", 7, null, "encoding unavailable"]);
+  context.encodeError = false;
+  pixels[0] = 0;
+  const before = counts.encodes;
+  await sample();
+  assert.equal(counts.encodes, before + 1);
+});
+
+test("moving frames avoid readbacks and every active request encodes a fresh picture", async () => {
+  const { sample, pixels, counts } = videoBar();
+  for (let i = 0; i < 12; i++) {
+    pixels[0] = i;
+    await sample();
+  }
+  assert.deepEqual(counts, { draws: 12, reads: 0, encodes: 12 });
+  for (let i = 0; i < 5; i++) await sample();
+  const before = counts.encodes,
+    reads = counts.reads;
+  await sample("frame");
+  await sample("frame");
+  await sample();
+  assert.equal(counts.encodes, before + 3);
+  assert.equal(counts.reads, reads);
+});
+
+test("a failed read, resize, crop, cancel or release cannot reuse an idle frame", async () => {
+  const { sample, ui, video, counts, context } = videoBar();
+  for (const reset of [
+    () => {
+      context.fail = true;
+    },
+    () => {
+      video.videoWidth = 4;
+      video.videoHeight = 8;
+    },
+    () => sample("crop"),
+    () => ui("cancel"),
+    () => ui("release"),
+    () => ui("reset"),
+  ]) {
+    for (let i = 0; i < 5; i++) await sample();
+    const before = counts.encodes;
+    await sample();
+    assert.equal(counts.encodes, before);
+    await reset();
+    await sample();
+    assert.equal(counts.encodes, before + 1);
+    context.fail = false;
+  }
+});
 
 test("practice is announced and reachable by Tab without submitting a command", async () => {
   const { ui, get, sent, key, text, active } = loadBar();

@@ -320,6 +320,7 @@ $("gear").onblur = () => {
 };
 function releaseDisplay() {
   displayVersion++;
+  idleFrame = null;
   if (recorder?.state === "recording") recorder.stop();
   display?.getTracks().forEach((t) => t.stop());
   display = null;
@@ -524,6 +525,49 @@ function capture() {
   return opening;
 }
 const frameCanvas = document.createElement("canvas");
+let idleFrame;
+// Only read pixels after repeated JPEGs. Still draw every sample and
+// always give Gemini Live a complete JPEG for its own send decision.
+function idleJpeg(canvas) {
+  const { width, height } = canvas;
+  const last = idleFrame;
+  let pixels;
+  if (last?.repeat || last?.pixels) {
+    try {
+      const { data } = canvas
+        .getContext("2d")
+        .getImageData(0, 0, width, height);
+      pixels = new Uint32Array(data.buffer, data.byteOffset, width * height);
+    } catch {
+      // A readback failure must not interrupt sharing.
+    }
+    if (pixels) {
+      for (const frame of [last, last.previous]) {
+        if (!frame?.pixels) continue;
+        let i = 0;
+        while (i < pixels.length && pixels[i] === frame.pixels[i]) i++;
+        if (i === pixels.length) {
+          idleFrame = { jpeg: frame.jpeg, repeat: true, pixels: frame.pixels };
+          return frame.jpeg;
+        }
+      }
+    }
+  }
+  idleFrame = null;
+  const jpeg = canvas.toDataURL("image/jpeg", 0.78);
+  if (!jpeg.startsWith("data:image/jpeg;base64,")) return jpeg;
+  const repeat = jpeg === last?.jpeg;
+  // A short alert can disappear at the next sample. Keep the prior view
+  // for that one comparison only, then drop both if motion continues.
+  const keep = pixels && last.repeat;
+  idleFrame = {
+    jpeg,
+    repeat,
+    pixels: keep ? pixels : null,
+    previous: keep && !repeat && last.pixels ? last : null,
+  };
+  return jpeg;
+}
 async function media(kind, arg, fresh = false) {
   if (fresh) {
     // Bind every GNOME recording to a new verified source. Leave the voice
@@ -536,7 +580,10 @@ async function media(kind, arg, fresh = false) {
       if (current === displayVersion) releaseDisplay();
     }
   }
+  const current = displayVersion;
   await capture();
+  if (current !== displayVersion) throw Error("Cancelled");
+  if (kind !== "idleFrame") idleFrame = null;
   if (kind === "record") {
     const parts = [];
     const blob = await new Promise((resolve, reject) => {
@@ -558,9 +605,12 @@ async function media(kind, arg, fresh = false) {
   const scale = kind === "crop" ? 1 : Math.min(1, 1440 / Math.max(w, h));
   const width = Math.max(1, Math.round(((w * r.w) / 1000) * scale));
   const height = Math.max(1, Math.round(((h * r.h) / 1000) * scale));
+  if (c.width !== width || c.height !== height) idleFrame = null;
   if (c.width !== width) c.width = width;
   if (c.height !== height) c.height = height;
-  c.getContext("2d").drawImage(
+  // Without an explicit hint, repeated reads can switch the raster backend
+  // mid-stream and change the scaled JPEG even for a stationary source.
+  c.getContext("2d", { willReadFrequently: false }).drawImage(
     video,
     (w * r.x) / 1000,
     (h * r.y) / 1000,
@@ -571,6 +621,7 @@ async function media(kind, arg, fresh = false) {
     c.width,
     c.height,
   );
+  if (kind === "idleFrame") return idleJpeg(c);
   return kind === "crop" ? c.toDataURL() : c.toDataURL("image/jpeg", 0.78);
 }
 function record(seconds) {
@@ -694,6 +745,7 @@ sky.on("ui", async (name, data) => {
       releaseDisplay();
       break;
     case "cancel":
+      idleFrame = null;
       if (recorder?.state === "recording") recorder.stop();
       break;
     case "media":

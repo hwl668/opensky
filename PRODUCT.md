@@ -485,6 +485,8 @@ Opensky understands many short requests by itself. They run at once, don’t nee
 
 Your AI needs to see the screen to help with it. Opensky takes a picture of the shared screen when you ask for something and another after each batch of steps. Pictures are reduced to at most 1,440 pixels on the longest side.
 
+While Gemini Live is listening between requests, Opensky still draws each video sample. It can [reuse a recent JPEG](app/bar.js) only when every scaled pixel matches that picture. If an alert appears for one sample and disappears, the AI can still see both changes. [Video tests](test/bar-preview.test.js) cover small changes and Stop.
+
 On a Mac or Windows with multiple displays, choose **Settings → More → Screen to share until you quit**. For example, put a video editor in the middle of the second screen, select that screen and ask Opensky to press Play while you type on the first. Changing screens ends the current session. Moving your mouse or clicking another app never switches the shared display.
 
 ### Rules

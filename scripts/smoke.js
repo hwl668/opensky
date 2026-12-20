@@ -1059,11 +1059,28 @@ app
       const canvas=document.createElement('canvas')
       canvas.width=1920;canvas.height=1080
       const ctx=canvas.getContext('2d')
-      const timer=setInterval(()=>ctx.fillRect(0,0,100,100),40)
+      ctx.fillStyle='#203854'
+      ctx.fillRect(0,0,canvas.width,canvas.height)
+      ctx.fillStyle='#eee'
+      ctx.fillText('Sample 123',40,40)
+      ctx.fillRect(0,0,10,10)
+      const timer=setInterval(()=>ctx.fillRect(0,0,10,10),40)
       setTimeout(()=>clearInterval(timer),2000)
       return canvas.captureStream(24)
     }
     const frame=await media('frame')
+    const encode=frameCanvas.toDataURL
+    let encodes=0
+    frameCanvas.toDataURL=function(...args){encodes++;return encode.apply(this,args)}
+    try {
+      for(let i=0;i<8;i++){
+        if(await media('idleFrame')!==frame) throw Error('Static video changed')
+      }
+      if(encodes!==3) throw Error('Expected three idle encodes, got '+encodes)
+      if(await media('frame')!==frame || encodes!==4) throw Error('Missing fresh frame')
+    } finally {
+      delete frameCanvas.toDataURL
+    }
     const crop=await media('crop',{x:0,y:0,w:500,h:500})
     const previousTrack=display.getVideoTracks()[0], voiceVersion=version
     const data=await media('record',1,true)

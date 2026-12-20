@@ -63,6 +63,8 @@ Use [trusted local servers](docs/local.md). Disable Ollama cloud features and St
 
 **Sharing continues through silence.** A private notification or someone talking nearby can become part of the session. Opensky samples your selected screen at up to one frame per second and sends extra images with typed commands and the results of actions. In text-only mode, it sends images on demand.
 
+Between Gemini Live requests, the video capture window can keep a scaled picture and its JPEG in memory to avoid repeated encoding. When a picture changes, it can also keep the previous pair until the next sample in case a brief alert disappears. A foreground capture, a change of shared display or Stop clears these references. This does not hide any part of the screen or change where pictures go.
+
 ### Active window controls
 
 [Saved workflows](docs/commands.md#save-and-replay-a-workflow) store names and command templates in plain text in the app data directory. Only save templates you trust. Enter private values at replay time, and stop any live audio or video sharing first. Opensky keeps recognized workflow requests from the bar and local Whisper out of model conversations. Sensitive steps still require approval even if you have reduced prompts for model actions.

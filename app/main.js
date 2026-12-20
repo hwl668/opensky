@@ -2002,7 +2002,11 @@ function connect() {
       // A picture from a moment ago comes with the counts from back then.
       const { frame, hands } = (background !== true && guard.takeFrame()) || {
         hands: guard.hands(),
-        frame: await media("frame"),
+        frame: await media(
+          background === true && !working && liveModels[mode]
+            ? "idleFrame"
+            : "frame",
+        ),
       };
       if (token === epoch && (background !== true || working))
         guard.saw(frame, hands);
