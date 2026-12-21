@@ -11,7 +11,7 @@ sudo pacman -S --needed grim wtype xorg-xwayland
 yay -S --needed wlrctl
 ```
 
-**On X11**, install `xdotool` instead.
+**On X11**, install `xdotool` instead. The optional [One window only](commands.md#keep-other-windows-private) mode needs a 100% display scale and a window visible to the X11 and AT-SPI helpers. Wayland sessions use their existing sharing controls.
 
 **On GNOME with Wayland**, install the portal dependencies if your Ubuntu installation lacks them.
 
@@ -72,7 +72,7 @@ Open the AppImage or run `opensky` from the extracted archive. Install the porta
 
 Opensky asks GNOME for permission through the desktop portal. It doesn’t need root, a shell extension or access to raw input devices.
 
-1. When setup reaches **Let Opensky help on screen**, press **Choose a screen**. Later, use **Settings → Access → Test everything** or run a command.
+1. When setup reaches **Let Opensky help on screen**, press **Choose a screen**. Later, use **Settings → Access → Check my computer** or run a command.
 2. In GNOME’s dialog, choose a display and turn on **Allow Remote Interaction**. Keep **Remember This Selection** checked to skip the dialog next time.
 3. Click **Share**. GNOME shows an orange indicator in the top bar while Opensky can see and control your desktop. Click it to stop sharing. Stop in Opensky ends sharing too, and so does finishing the permission check. Otherwise it ends after 90 seconds without a command. GNOME keeps the indicator up for at least 5 seconds, even if sharing ended sooner.
 
