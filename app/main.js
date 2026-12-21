@@ -2324,10 +2324,14 @@ function connect() {
       if (token !== epoch || reviewing()) return "";
       const count = reviewCount();
       countInput();
+      // Only a continuous Live session has idle samples before a request.
+      let phase;
+      if (windows && background === true && liveModels[mode])
+        phase = working ? "request" : "listening";
       // A picture from a moment ago comes with the counts from back then.
       const { frame, hands } = (background !== true && guard.takeFrame()) || {
         hands: guard.hands(),
-        frame: await media("frame"),
+        frame: await media("frame", phase),
       };
       if (token === epoch && (background !== true || working))
         guard.saw(frame, hands);

@@ -328,6 +328,8 @@ $("gear").onblur = () => {
 };
 function releaseDisplay() {
   displayVersion++;
+  lastSample = null;
+  pendingFrame?.finish();
   if (recorder?.state === "recording") recorder.stop();
   const current = display;
   display = null;
@@ -563,6 +565,64 @@ function capture() {
   return opening;
 }
 const frameCanvas = document.createElement("canvas");
+let lastSample,
+  pendingFrame,
+  captureEpoch = 0;
+
+// Live samples about once a second. A burst of video frames is a hint
+// that the monitor may still be presenting a scroll when the user asks.
+function noteSample(track, previous) {
+  try {
+    if (
+      track.getSettings().displaySurface !== "monitor" ||
+      track.readyState !== "live" ||
+      track.muted
+    )
+      return;
+    const count = video.getVideoPlaybackQuality().totalVideoFrames;
+    if (!Number.isSafeInteger(count) || count < 1) return;
+    const at = performance.now();
+    const elapsed = previous && at - previous.at;
+    const moving =
+      previous?.track === track &&
+      elapsed >= 800 &&
+      elapsed <= 1500 &&
+      count - previous.count >= 8;
+    lastSample = { track, at, count, moving };
+  } catch {
+    // Missing playback metadata leaves ordinary sampling unchanged.
+  }
+}
+
+// The first callback can still present the old page. A still desktop
+// might never produce another frame, so bound the wait before drawing.
+function waitForMonitor(track) {
+  const { promise, resolve } = Promise.withResolvers();
+  const wait = { track, promise, finish };
+  pendingFrame = wait;
+  let callback,
+    remaining = 2;
+  const timer = setTimeout(finish, 120);
+  function finish() {
+    if (pendingFrame !== wait) return;
+    pendingFrame = null;
+    clearTimeout(timer);
+    if (callback != null) video.cancelVideoFrameCallback(callback);
+    resolve();
+  }
+  function next() {
+    if (pendingFrame !== wait) return;
+    try {
+      callback = video.requestVideoFrameCallback(() =>
+        --remaining ? next() : finish(),
+      );
+    } catch {
+      finish();
+    }
+  }
+  next();
+  return wait;
+}
 async function media(kind, arg, fresh = false) {
   if (fresh) {
     // Bind every GNOME recording to a new verified source. Leave the voice
@@ -575,9 +635,38 @@ async function media(kind, arg, fresh = false) {
       if (current === displayVersion) releaseDisplay();
     }
   }
-  const current = displayVersion;
+  const current = displayVersion,
+    epoch = captureEpoch;
   await capture();
-  if (current !== displayVersion) throw Error("Cancelled");
+  if (current !== displayVersion) throw screenCancelled;
+  const previous = lastSample;
+  lastSample = null;
+  if (kind === "frame" && arg === "listening")
+    noteSample(display.getVideoTracks()[0], previous);
+  if (kind === "frame" && arg === "request") {
+    if (epoch !== captureEpoch) throw screenCancelled;
+    let wait = pendingFrame;
+    if (
+      !wait &&
+      previous?.moving &&
+      performance.now() - previous.at <= 1500 &&
+      previous.track === display.getVideoTracks()[0] &&
+      typeof video.requestVideoFrameCallback === "function" &&
+      typeof video.cancelVideoFrameCallback === "function"
+    )
+      wait = waitForMonitor(previous.track);
+    if (wait) {
+      await wait.promise;
+      if (
+        current !== displayVersion ||
+        epoch !== captureEpoch ||
+        display?.getVideoTracks()[0] !== wait.track ||
+        wait.track.readyState !== "live" ||
+        wait.track.muted
+      )
+        throw screenCancelled;
+    }
+  }
   if (kind === "record") {
     const parts = [];
     const blob = await new Promise((resolve, reject) => {
@@ -737,6 +826,8 @@ sky.on("ui", async (name, data) => {
       releaseDisplay();
       break;
     case "cancel":
+      captureEpoch++;
+      pendingFrame?.finish();
       // Keep a ready stream for this voice session. A pending open belongs
       // to the cancelled command and must not hold up its replacement.
       if (opening) releaseDisplay();
