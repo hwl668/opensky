@@ -290,6 +290,12 @@ function desktop(t, { locale = "en", gap = 8, access } = {}) {
           visibility = new Visibility(bar);
           return connect();
         },
+        liveVideo() {
+          live = null;
+          config.provider = "gemini";
+          providerEnv.GEMINI_API_KEY = "synthetic";
+          return connect();
+        },
         barFocused: () => barFocused(),
         barTyped: (input) => barTyped(input),
         set busy(value) { busy = value; },
@@ -331,6 +337,24 @@ function submit(desk, text, { hold = 90, keys = [ENTER] } = {}) {
   return desk.api.run(text);
 }
 const ends = (desk) => desk.ended.map(({ kind }) => kind);
+
+test("Windows distinguishes listening from a Live request on the same screen stream", async (t) => {
+  const desk = desktop(t);
+  const phases = [];
+  desk.picture = ({ kind, arg }) => {
+    phases.push([kind, arg]);
+    return "data:image/jpeg;base64,YWJj";
+  };
+  const client = desk.api.liveVideo();
+  await client.frame(true, false);
+  await client.frame(true, true);
+  await client.frame(false, true);
+  assert.deepEqual(phases, [
+    ["frame", "listening"],
+    ["frame", "request"],
+    ["frame", undefined],
+  ]);
+});
 
 test("a paused local lookup cannot start a new AI request", async (t) => {
   const text = "point to Save";

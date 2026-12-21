@@ -78,7 +78,8 @@ function loadBar(options = {}) {
     document: {
       getElementById: get,
       querySelector: () => null,
-      createElement: (tag) => element(tag),
+      createElement: (tag) =>
+        tag === "video" && options.video ? options.video : element(tag),
     },
     screen: options.screen || { availHeight: 900 },
     getComputedStyle: () => ({ font: "14px sans-serif" }),
@@ -662,6 +663,130 @@ function screenStream(name) {
     getTracks: () => [track],
     getVideoTracks: () => [track],
   };
+}
+
+// A new JPEG can still contain an earlier video presentation.
+async function movingMonitor(t, { surface = "monitor", advance = 20 } = {}) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const stream = screenStream("scroll");
+  Object.assign(stream.track, {
+    readyState: "live",
+    getSettings: () => ({ displaySurface: surface }),
+  });
+  let count = 1,
+    callback;
+  const video = {
+    async play() {},
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: count }),
+    requestVideoFrameCallback(fn) {
+      callback = fn;
+      return 1;
+    },
+    cancelVideoFrameCallback() {
+      callback = null;
+    },
+  };
+  const { ui, sent } = loadBar({
+    video,
+    platform: "win32",
+    getDisplayMedia: async () => stream,
+  });
+  const frame = (id, arg = "request") =>
+    ui("media", { id, kind: "frame", arg });
+  await frame(1, "listening");
+  t.mock.timers.tick(1000);
+  count += advance;
+  await frame(2, "listening");
+  assert.deepEqual(sent.splice(0), [
+    ["result", 1, "scroll"],
+    ["result", 2, "scroll"],
+  ]);
+  return {
+    frame,
+    ui,
+    sent,
+    stream,
+    video,
+    get callback() {
+      return callback;
+    },
+  };
+}
+
+test("the first Live request after a scroll can see a badge behind a queued frame", async (t) => {
+  const monitor = await movingMonitor(t);
+  const { frame, ui, sent, stream } = monitor;
+  await ui("cancel"); // Speech onset keeps the live share.
+  const read = frame(3);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, []);
+  monitor.callback(); // The first presentation still shows the scroll.
+  assert.deepEqual(sent, []);
+  stream.name = "badge";
+  monitor.callback();
+  await read;
+  assert.deepEqual(sent.pop(), ["result", 3, "badge"]);
+  assert.equal(monitor.callback, null);
+  await frame(4);
+  assert.deepEqual(sent.pop(), ["result", 4, "badge"]);
+});
+
+test("a still monitor with no more presentations draws at 120 ms", async (t) => {
+  const monitor = await movingMonitor(t);
+  const { frame, sent, stream } = monitor;
+  const read = frame(3);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(119);
+  assert.deepEqual(sent, []);
+  stream.name = "settled";
+  t.mock.timers.tick(1);
+  await read;
+  assert.deepEqual(sent, [["result", 3, "settled"]]);
+  assert.equal(monitor.callback, null);
+});
+
+for (const action of ["cancel", "release", "reset", "replace", "mute"]) {
+  test(action + " prevents delivery during a post-scroll wait", async (t) => {
+    const monitor = await movingMonitor(t);
+    const { frame, ui, sent, stream } = monitor;
+    const reads = [frame(3), frame(4)];
+    await new Promise(setImmediate);
+    const late = monitor.callback;
+    if (action === "replace")
+      stream.getVideoTracks = () => [{ ...stream.track }];
+    else if (action === "mute") stream.track.muted = true;
+    else await ui(action);
+    t.mock.timers.tick(120);
+    await Promise.all(reads);
+    late();
+    assert.deepEqual(
+      sent,
+      [3, 4].map((id) => ["result", id, null, "Cancelled"]),
+    );
+    assert.equal(monitor.callback, null);
+  });
+}
+
+for (const [label, options, prepare] of [
+  ["quiet capture", { advance: 1 }],
+  ["window capture", { surface: "window" }],
+  ["expired hint", {}, (h, t) => t.mock.timers.tick(1501)],
+  [
+    "missing callbacks",
+    {},
+    (h) => {
+      h.video.requestVideoFrameCallback = undefined;
+    },
+  ],
+  ["ordinary capture", {}, (h) => h.frame(3, "ordinary")],
+]) {
+  test(label + " does not wait for a presentation", async (t) => {
+    const h = await movingMonitor(t, options);
+    await prepare?.(h, t);
+    await h.frame(4);
+    assert.deepEqual(h.sent.pop(), ["result", 4, "scroll"]);
+    assert.equal(h.callback, undefined);
+  });
 }
 
 test("a new frame never waits for a cancelled screen open", async () => {
