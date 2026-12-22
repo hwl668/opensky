@@ -220,3 +220,92 @@ test("a local gateway gets the transcript, tools and updated image, and cannot r
   assert.equal(requests.length, 3);
   assert.equal(requests.at(-1).path, "/redirect/chat/completions");
 });
+
+test("a gateway wait sends the current frame and Stop prevents a later read", async (t) => {
+  const steps = [{ action: "wait", effect: "none" }];
+  async function replay(start, stop = false) {
+    let now = 0;
+    const reads = [],
+      sent = [],
+      replies = [];
+    // Synthetic frame IDs and a virtual clock. Only the injected transport
+    // and wait advance time, so the warning can move without a timer race.
+    const client = new CustomGateway(
+      "",
+      {
+        baseUrl: root,
+        model: "test",
+        preferences: "",
+        arm() {},
+        status() {},
+        cancel() {},
+        frame() {
+          const id = now >= start && now < start + 120 ? "warning" : "page";
+          reads.push([now, id]);
+          return id;
+        },
+        act(batch) {
+          assert.deepEqual(batch, steps);
+          // Interrupt partway through the desktop's 400 ms wait. Even
+          // if that wait completes, the gateway must not read again.
+          now += 150;
+          if (stop) client.interrupt();
+          now += 250;
+        },
+        done: (text) => replies.push(text),
+        error: assert.fail,
+      },
+      async (_, { body }) => {
+        const images = JSON.parse(body)
+          .messages.at(-1)
+          .content.filter((item) => item.type === "image_url");
+        sent.push(images.map((item) => item.image_url.url));
+        now += 280;
+        const message =
+          sent.length === 3
+            ? { role: "assistant", content: "Done" }
+            : {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "wait" + sent.length,
+                    type: "function",
+                    function: {
+                      name: "desktop",
+                      arguments: JSON.stringify({ steps }),
+                    },
+                  },
+                ],
+              };
+        return Response.json({ choices: [{ message }] });
+      },
+    );
+    try {
+      await client.ask("Monitor this export and report errors");
+      assert.deepEqual(replies, stop ? [] : ["Done"]);
+      assert.deepEqual(
+        reads.map(([ms]) => ms),
+        stop ? [0] : [0, 680, 1360],
+      );
+      assert.deepEqual(
+        sent.map((images) => images.at(-1)),
+        reads.map(([, id]) => id),
+      );
+      return sent.flat();
+    } finally {
+      client.close();
+    }
+  }
+
+  // The same 120 ms warning may disappear between reads. Report the
+  // result without making a missed warning a requirement.
+  const between = await replay(430);
+  const across = await replay(620);
+  assert.deepEqual(across, ["page", "warning", "page"]);
+  assert.deepEqual(await replay(Infinity), ["page", "page", "page"]);
+  assert.deepEqual(await replay(430, true), ["page"]);
+  t.diagnostic("Frames at 0, 680 and 1360 ms");
+  t.diagnostic("430–550 ms   " + between.join(" / "));
+  t.diagnostic("620–740 ms   " + across.join(" / "));
+});
