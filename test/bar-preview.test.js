@@ -79,7 +79,11 @@ function loadBar(options = {}) {
       getElementById: get,
       querySelector: () => null,
       createElement: (tag) =>
-        tag === "video" && options.video ? options.video : element(tag),
+        tag === "canvas" && options.canvas
+          ? options.canvas()
+          : tag === "video" && options.video
+            ? options.video
+            : element(tag),
     },
     screen: options.screen || { availHeight: 900 },
     getComputedStyle: () => ({ font: "14px sans-serif" }),
@@ -119,6 +123,7 @@ function loadBar(options = {}) {
     },
     loudness: () => 0,
     draw: (name) => element(name),
+    warningChange: require("../app/screen-sample").warningChange,
     drawScreen: (_, video) => video.srcObject.name,
     h,
     btn: (kind, label, onclick) => h("button." + kind, { onclick }, label),
@@ -1251,4 +1256,312 @@ test("pointing at the bar shows Settings without moving the microphone", async (
   get("prompt").value = "scroll down";
   get("prompt").oninput();
   assert.equal(bar.style.width, "320px");
+});
+
+async function warningMonitor(t, paint) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"] });
+  const stream = screenStream("monitor");
+  Object.assign(stream.track, {
+    readyState: "live",
+    getSettings: () => ({ displaySurface: "monitor" }),
+  });
+  let frames = 1,
+    reads = 0,
+    callback,
+    opens = 0;
+  const video = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    async play() {},
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }),
+    requestVideoFrameCallback(fn) {
+      callback = fn;
+      return 123;
+    },
+    cancelVideoFrameCallback() {
+      callback = null;
+    },
+  };
+  const { ui, sent } = loadBar({
+    video,
+    platform: "win32",
+    async getDisplayMedia() {
+      opens++;
+      return stream;
+    },
+    canvas: () => ({
+      getContext: () => ({
+        drawImage(source) {
+          this.sample = source === video ? frames : 0;
+        },
+        getImageData(x, y, w, h) {
+          assert.deepEqual([w, h], [384, 216]);
+          reads++;
+          const data = new Uint8ClampedArray(w * h * 4);
+          if (paint) paint(data, w, this.sample);
+          else if (this.sample > 1)
+            for (const i of [0, 1, w, w + 1]) data[4 * i] = 255;
+          return { data };
+        },
+      }),
+    }),
+  });
+  const frame = (arg) => ui("media", { id: 1, kind: "frame", arg });
+  const watch = () => ui("media", { id: 2, kind: "warning" });
+  await frame("warning-start");
+  sent.length = 0;
+  return {
+    watch,
+    stream,
+    ui,
+    sent,
+    frame,
+    advance() {
+      frames++;
+    },
+    counts() {
+      return { opens, reads };
+    },
+    get callback() {
+      return callback;
+    },
+  };
+}
+test("a hidden bar wakes on the decoded frame count without reading a still monitor repeatedly", async (t) => {
+  const h = await warningMonitor(t);
+  const pending = h.watch();
+  t.mock.timers.tick(120);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 0 });
+  h.advance();
+  t.mock.timers.tick(40);
+  await pending;
+  assert.deepEqual(h.sent, [["result", 2, "changed"]]);
+  assert.equal(h.callback, null);
+  t.mock.timers.tick(500);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+});
+test("a repaint callback and the timer share a bounded lifetime", async (t) => {
+  const h = await warningMonitor(t);
+  const pending = h.watch();
+  t.mock.timers.tick(35);
+  h.callback();
+  t.mock.timers.tick(350);
+  await pending;
+  assert.deepEqual(h.sent, [["result", 2, "quiet"]]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+  assert.equal(h.callback, null);
+});
+for (const event of ["cancel", "release", "replace", "mute"]) {
+  test("no late probe or reopened share on " + event, async (t) => {
+    const h = await warningMonitor(t);
+    const pending = h.watch(),
+      late = h.callback;
+    h.advance();
+    if (event === "replace")
+      h.stream.getVideoTracks = () => [{ readyState: "live" }];
+    else if (event === "mute") h.stream.track.muted = true;
+    else await h.ui(event);
+    t.mock.timers.tick(400);
+    await pending;
+    late();
+    assert.ok(!h.sent[0][2]);
+    assert.equal(h.callback, null);
+    await h.frame("warning-next");
+    assert.deepEqual(h.sent.at(-1), ["result", 1, null, "Cancelled"]);
+    assert.deepEqual(h.counts(), { opens: 1, reads: 0 });
+  });
+}
+
+// Sparse replay: the ordinary draw was due at 691, the first warning
+// presentation at 748 and it had cleared at 760. Only wait if still stale.
+test("a stalled source gets one bounded chance to deliver its first new frame", async (t) => {
+  const h = await warningMonitor(t);
+  const pending = h.watch();
+  t.mock.timers.tick(400);
+  await pending;
+  let done = false;
+  const read = h.frame("warning-next").then(() => {
+    done = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done, false);
+  t.mock.timers.tick(57);
+  h.advance();
+  h.callback?.();
+  t.mock.timers.tick(10);
+  await read;
+  assert.equal(done, true);
+  assert.equal(h.callback, null);
+  assert.equal(h.sent.at(-1)[2], "monitor");
+  await h.frame("warning-next");
+  assert.equal(h.counts().opens, 1);
+});
+
+test("a static track adds at most one 72 ms grace window and no pixel reads", async (t) => {
+  const h = await warningMonitor(t);
+  const initial = h.watch();
+  t.mock.timers.tick(400);
+  await initial;
+  const frame = h.frame("warning-next");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(h.callback);
+  t.mock.timers.tick(72);
+  await frame;
+  assert.equal(h.callback, null);
+  await h.frame("warning-last");
+  assert.deepEqual(h.counts(), { opens: 1, reads: 0 });
+});
+
+for (const event of ["cancel", "release", "replace", "mute"]) {
+  test(
+    "a stalled first follow-up honors " + event + " during the grace window",
+    async (t) => {
+      const h = await warningMonitor(t);
+      const reading = h.frame("warning-next");
+      await new Promise((resolve) => setImmediate(resolve));
+      const late = h.callback;
+      assert.ok(late);
+      if (event === "mute") h.stream.track.muted = true;
+      else if (event === "replace")
+        h.stream.getVideoTracks = () => [{ readyState: "live" }];
+      else await h.ui(event);
+      t.mock.timers.tick(90);
+      await reading;
+      late();
+      assert.equal(h.callback, null);
+      assert.deepEqual(h.sent.at(-1), ["result", 1, null, "Cancelled"]);
+      assert.deepEqual(h.counts(), { opens: 1, reads: 0 });
+    },
+  );
+}
+test("an expired reference cannot wake a recovery or expose old pixels", async (t) => {
+  const h = await warningMonitor(t);
+  h.advance();
+  t.mock.timers.tick(1801);
+  await h.ui("media", { id: 7, kind: "warning", arg: "recover" });
+  assert.deepEqual(h.sent, [["result", 7, "quiet"]]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 0 });
+});
+test("a recovery compares against the last observation and is single-use", async (t) => {
+  const h = await warningMonitor(t);
+  h.advance();
+  for (const id of [7, 8])
+    await h.ui("media", { id, kind: "warning", arg: "recover" });
+  assert.deepEqual(h.sent, [
+    ["result", 7, "changed"],
+    ["result", 8, "quiet"],
+  ]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+});
+
+test("a slow wait skips the grace window but keeps a reference for a faster reply", async (t) => {
+  const h = await warningMonitor(t);
+  await h.frame("warning-reference");
+  // The fixture sets null on cancellation. No callback was registered.
+  assert.equal(h.callback, undefined);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 0 });
+  h.advance();
+  await h.watch();
+  assert.deepEqual(h.sent.at(-1), ["result", 2, "changed"]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+  await h.frame("warning-last");
+  h.advance();
+  await h.ui("media", { id: 3, kind: "warning", arg: "recover" });
+  assert.deepEqual(h.sent.at(-1), ["result", 3, "quiet"]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+});
+
+function toolbarPatches(data, width, frame) {
+  data.fill(255);
+  for (const [n, x, y, rgb] of [
+    [2, 80, 27, [0, 138, 255]],
+    [3, 187, 24, [87, 95, 99]],
+  ]) {
+    if (frame < n) continue;
+    for (let dy = 0; dy < 4; dy++)
+      for (let dx = 0; dx < 4; dx++)
+        data.set(rgb, 4 * ((y + dy) * width + x + dx));
+  }
+}
+
+test("only the first toolbar change yields, including when both marks share a band", async (t) => {
+  const h = await warningMonitor(t, toolbarPatches);
+  const pending = h.watch();
+  h.advance();
+  t.mock.timers.tick(80);
+  assert.ok(h.callback);
+  assert.deepEqual(h.sent, []);
+  h.advance();
+  t.mock.timers.tick(40);
+  await pending;
+  assert.deepEqual(h.sent, [["result", 2, "changed"]]);
+  assert.equal(h.callback, null);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 3 });
+});
+
+test("a stable toolbar change keeps the original wait without rereading a stale frame", async (t) => {
+  const h = await warningMonitor(t, toolbarPatches);
+  const pending = h.watch();
+  h.advance();
+  // Present the icon before advancing the mock clock to the deadline.
+  t.mock.timers.tick(40);
+  assert.ok(h.callback);
+  t.mock.timers.tick(360);
+  await pending;
+  assert.deepEqual(h.sent, [["result", 2, "quiet"]]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+  assert.equal(h.callback, null);
+});
+
+test("a late edge notice and the deadline comparison are never deferred", async (t) => {
+  const h = await warningMonitor(t, toolbarPatches);
+  const pending = h.watch();
+  t.mock.timers.tick(216);
+  h.advance();
+  t.mock.timers.tick(40);
+  await pending;
+  assert.deepEqual(h.sent, [["result", 2, "changed"]]);
+  await h.frame("warning-next");
+  h.advance();
+  await h.ui("media", { id: 3, kind: "warning", arg: "recover" });
+  assert.deepEqual(h.sent.at(-1), ["result", 3, "changed"]);
+});
+
+test("cancelling after a deferred icon clears both the track and the pending callback", async (t) => {
+  const h = await warningMonitor(t, toolbarPatches);
+  const pending = h.watch();
+  h.advance();
+  t.mock.timers.tick(40);
+  const late = h.callback;
+  assert.ok(late);
+  await h.ui("cancel");
+  h.advance();
+  late();
+  t.mock.timers.tick(400);
+  await pending;
+  assert.equal(h.callback, null);
+  assert.ok(!h.sent[0][2]);
+  assert.deepEqual(h.counts(), { opens: 1, reads: 2 });
+});
+
+test("an icon already on screen when the wait starts is checked immediately", async (t) => {
+  const h = await warningMonitor(t, toolbarPatches);
+  h.advance();
+  await h.watch();
+  assert.deepEqual(h.sent, [["result", 2, "changed"]]);
+  // The first comparison settled before a callback was even scheduled.
+  assert.equal(h.callback, undefined);
+});
+
+test("a small alert at 160 ms wakes in time instead of waiting for the next change", async (t) => {
+  const h = await warningMonitor(t, toolbarPatches);
+  const pending = h.watch();
+  t.mock.timers.tick(120);
+  h.advance();
+  t.mock.timers.tick(40);
+  const active = !!h.callback;
+  t.mock.timers.tick(240);
+  await pending;
+  assert.equal(active, false);
+  assert.deepEqual(h.sent, [["result", 2, "changed"]]);
 });
