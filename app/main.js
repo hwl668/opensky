@@ -162,6 +162,7 @@ const {
 const { paste } = require("./paste");
 const { createShare, WorkScreen } = require("./share");
 const { capturesOff } = require("./windows-capture");
+const { warningTask, warningWatch } = require("./warning-wait");
 const { Login, LOGIN_FLAG } = require("./login");
 const { trustSystem } = require("./certificates");
 const { followSystemProxy, followProxy } = require("./proxy");
@@ -2155,6 +2156,9 @@ function barLeaves(seen) {
   driver.leaving(seen ? area : null);
 }
 let requestId = 0;
+// The input guard has a different signal after every Stop or completed
+// request. A prior watch can never shorten a later command or a workflow.
+const warningWatches = new WeakMap();
 const requests = new Map();
 ipcMain.on("result", (event, id, value, error) => {
   if (fromBar(event)) requests.get(id)?.(value, error);
@@ -2239,8 +2243,11 @@ function fromStream(kind, arg) {
     const id = ++requestId;
     // Don't say that it timed out. That would read like a lost connection.
     const timer = setTimeout(
-      () => requests.get(id)?.(null, "Opensky couldn’t see the screen."),
-      25000,
+      () =>
+        kind === "warning"
+          ? requests.get(id)?.("quiet")
+          : requests.get(id)?.(null, "Opensky couldn’t see the screen."),
+      kind === "warning" ? 400 : 25000,
     );
     requests.set(id, (value, error) => {
       clearTimeout(timer);
@@ -2942,7 +2949,24 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
       continue;
     }
     if (a === "wait") {
-      await delay(400);
+      const watch =
+        !localOnly &&
+        !resolveStep &&
+        checkCapture &&
+        warningWatches.get(signal);
+      if (watch) {
+        watch.validate(steps);
+        await watch.wait(
+          stills ? null : () => fromStream("warning"),
+          delay,
+          async () => {
+            await check();
+            watch.check();
+            return fromStream("warning", "recover");
+          },
+        );
+        await check();
+      } else await delay(400);
       if (windowOnly.active) await check();
       continue;
     }
@@ -3310,6 +3334,50 @@ function connect() {
       if (!isWorkflow(text)) return undefined;
       return inPlace(() => runWorkflow(text, true));
     },
+    warningWatch(text, signal) {
+      if (
+        !windows ||
+        app.isPackaged ||
+        process.env.OPENSKY_WARNING_WAIT !== "1" ||
+        mode !== "custom" ||
+        voice ||
+        lesson ||
+        windowOnly.active ||
+        request?.readOnly ||
+        request?.text !== text ||
+        !warningTask(text) ||
+        multiple()
+      )
+        return;
+      const target = frontNow();
+      if (!target) throw Error("Paused · The target changed. Ask again.");
+      const version = displayVersion,
+        reviews = reviewCount(),
+        id = shared().id;
+      const owner = guard.signal;
+      const { clicks, strokes } = guard.hands();
+      const watch = warningWatch(text, {
+        signal,
+        current() {
+          const hands = guard.hands();
+          return (
+            !owner.aborted &&
+            !reviewing() &&
+            reviews === reviewCount() &&
+            !windowOnly.active &&
+            !multiple() &&
+            version === displayVersion &&
+            id === shared().id &&
+            !bar.isFocused() &&
+            frontNow() === target &&
+            hands.clicks === clicks &&
+            hands.strokes === strokes
+          );
+        },
+      });
+      warningWatches.set(owner, watch);
+      return watch;
+    },
     controlRefs: namesShared(),
     observe: (frame, share = true) =>
       guard.observe(frame, share && namesShared()),
@@ -3431,9 +3499,16 @@ function connect() {
         !windowOnly.active
       )
         phase = working ? "request" : "listening";
+      const watch = warningWatches.get(guard.signal);
+      if (watch) {
+        watch.check();
+        phase = watch.started ? watch.followUp : "warning-start";
+        watch.started = true;
+      }
       // A picture from a moment ago comes with the counts from back then.
       const { frame, hands } = (!windowOnly.active &&
         background !== true &&
+        !watch &&
         guard.takeFrame()) || {
         hands: guard.hands(),
         frame: await media("frame", phase),

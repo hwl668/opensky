@@ -342,6 +342,8 @@ $("gear").onblur = () => {
 };
 function releaseDisplay() {
   displayVersion++;
+  warningTrack = null;
+  clearWarningReference();
   lastSample = null;
   pendingFrame?.finish();
   if (recorder?.state === "recording") recorder.stop();
@@ -599,6 +601,10 @@ function capture() {
 const frameCanvas = document.createElement("canvas");
 let lastSample,
   pendingFrame,
+  warningTrack,
+  warningCount,
+  warningReference,
+  graceAvailable,
   captureEpoch = 0;
 
 // Live samples about once a second. A burst of video frames is a hint
@@ -659,7 +665,204 @@ function waitForMonitor(track) {
   next();
   return wait;
 }
+function warningSource() {
+  return (
+    warningTrack &&
+    warningTrack === display?.getVideoTracks()[0] &&
+    warningTrack.readyState === "live" &&
+    !warningTrack.muted
+  );
+}
+function decodedFrames() {
+  try {
+    const n = video.getVideoPlaybackQuality?.().totalVideoFrames;
+    if (Number.isSafeInteger(n) && n > 0) return n;
+  } catch {
+    // An absent counter leaves normal presentation callbacks available.
+  }
+}
+
+// A hidden monitor may stall until just after the first deadline. Wait at
+// most once, and only when not one frame has decoded since the first shot.
+function firstWarningFrame() {
+  if (
+    !graceAvailable ||
+    pendingFrame ||
+    warningCount === undefined ||
+    decodedFrames() !== warningCount
+  )
+    return;
+  graceAvailable = false;
+  const { promise, resolve } = Promise.withResolvers();
+  const wait = (pendingFrame = { track: warningTrack, finish });
+  const timer = setTimeout(finish, 72);
+  const poll = setInterval(() => {
+    if (!warningSource() || decodedFrames() !== warningCount) finish();
+  }, 8);
+  let callback;
+  function finish() {
+    if (pendingFrame !== wait) return;
+    pendingFrame = null;
+    clearInterval(poll);
+    clearTimeout(timer);
+    try {
+      if (callback != null) video.cancelVideoFrameCallback(callback);
+    } catch {
+      // A released track can already be detached.
+    }
+    resolve();
+  }
+  try {
+    callback = video.requestVideoFrameCallback(finish);
+  } catch {
+    finish();
+  }
+  return promise;
+}
+// Keep both sides of the comparison on the same video-to-canvas path.
+// Sampling the resized JPEG canvas instead adds a GPU readback and
+// resampling artifacts around high-contrast text.
+function clearWarningReference() {
+  if (!warningReference) return;
+  clearTimeout(warningReference.timer);
+  warningReference.canvas.width = 0;
+  warningReference = null;
+}
+function warningCanvas() {
+  const scale = Math.min(
+    1,
+    384 / Math.max(video.videoWidth, video.videoHeight),
+  );
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+  canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+  return { canvas, ctx: canvas.getContext("2d", { willReadFrequently: true }) };
+}
+function rememberWarningFrame() {
+  clearWarningReference();
+  try {
+    const { canvas, ctx } = warningCanvas();
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    warningReference = {
+      canvas,
+      ctx,
+      timer: setTimeout(clearWarningReference, 1800),
+    };
+  } catch {
+    // A failed thumbnail cannot prevent the regular screenshot.
+  }
+}
+// Never call capture() here. Inspect only an already open monitor and
+// return a timing hint, never its pixels. The ordinary frame path takes
+// a fresh picture after the main process rechecks the target.
+function watchWarning(recover) {
+  const track = warningTrack;
+  const current = () => track === warningTrack && warningSource();
+  if (!current() || pendingFrame) throw screenCancelled;
+  if (
+    track.getSettings?.().displaySurface !== "monitor" ||
+    !video.requestVideoFrameCallback ||
+    !video.cancelVideoFrameCallback
+  )
+    return "quiet";
+  const reference = warningReference;
+  if (recover && !reference) return "quiet";
+  if (reference) {
+    clearTimeout(reference.timer);
+    warningReference = null;
+  }
+  const { canvas, ctx } = reference ?? warningCanvas();
+  const { width: w, height: h } = canvas;
+  function sample(live) {
+    if (live) ctx.drawImage(video, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h).data;
+  }
+  if (recover) {
+    try {
+      if (warningCount !== undefined && decodedFrames() === warningCount)
+        return "quiet";
+      return warningChange(sample(false), sample(true), w)
+        ? "changed"
+        : "quiet";
+    } catch {
+      return "quiet";
+    } finally {
+      canvas.width = 0;
+    }
+  }
+  const { promise, resolve } = Promise.withResolvers();
+  const wait = (pendingFrame = { track, finish });
+  const timer = setTimeout(() => finish("quiet"), 370);
+  let callback,
+    previous,
+    count = warningCount,
+    last = -Infinity;
+  const began = performance.now();
+  let deferred = false;
+  function deferIcon() {
+    deferred = true;
+  }
+  // Hidden bars can keep decoding without presentation callbacks. Check
+  // only the counter when quiet, and sample a missed final frame as well.
+  const poll = setInterval(() => inspect(false), 36);
+  function finish(status) {
+    if (pendingFrame !== wait) return;
+    pendingFrame = null;
+    clearTimeout(timer);
+    clearInterval(poll);
+    try {
+      if (callback != null) video.cancelVideoFrameCallback(callback);
+    } catch {
+      // Late callbacks also check ownership.
+    }
+    previous = null;
+    canvas.width = 0;
+    resolve(current() ? status : null);
+  }
+  function inspect(presented, opening = false) {
+    if (pendingFrame !== wait) return;
+    if (!current()) return finish();
+    try {
+      const now = performance.now();
+      // Reserve faster probes for the front of the wait, where an
+      // advance leaves the most time to catch a second change.
+      if (now - last < (now - began < 220 ? 30 : 48)) return;
+      const total = decodedFrames();
+      if (!presented && (total === undefined || total === count)) return;
+      count = total;
+      // Read back the saved sample only if there is a new frame.
+      if (!previous && reference) previous = sample(false);
+      const pixels = sample(true);
+      // Leave already visible changes alone. Only a new compact patch
+      // during the first four poll intervals can yield, regardless of
+      // position. Compare the next change against the updated frame.
+      const defer =
+        !opening && !deferred && now - began <= 144 ? deferIcon : undefined;
+      if (previous && warningChange(previous, pixels, w, defer))
+        return finish("changed");
+      previous = pixels;
+      last = now;
+    } catch {
+      finish("quiet");
+    }
+  }
+  function next(presented) {
+    inspect(presented !== false, presented === false);
+    if (pendingFrame !== wait) return;
+    try {
+      callback = video.requestVideoFrameCallback(next);
+    } catch {
+      finish("quiet");
+    }
+  }
+  next(false);
+  return promise;
+}
 async function media(kind, arg, fresh = false, windowOnly = false) {
+  if (kind === "warning") {
+    if (fresh || windowOnly) throw screenCancelled;
+    return watchWarning(arg === "recover");
+  }
   if (fresh) {
     // Bind every GNOME recording to a new verified source. Leave the voice
     // session and any newer recording alone on failure or cancellation.
@@ -673,8 +876,36 @@ async function media(kind, arg, fresh = false, windowOnly = false) {
   }
   const current = displayVersion,
     epoch = captureEpoch;
+  const watching =
+    kind === "frame" &&
+    (arg === "warning-next" ||
+      arg === "warning-reference" ||
+      arg === "warning-start" ||
+      arg === "warning-last");
+  if (watching && arg !== "warning-start" && !warningSource())
+    throw screenCancelled;
   await capture();
   if (current !== displayVersion) throw screenCancelled;
+  if (watching) {
+    if (epoch !== captureEpoch || windowOnly) throw screenCancelled;
+    if (arg === "warning-start") {
+      warningTrack = display.getVideoTracks()[0];
+      graceAvailable = true;
+    } else {
+      const wait = arg === "warning-next" && firstWarningFrame();
+      graceAvailable = false;
+      if (wait) await wait;
+    }
+    if (
+      epoch !== captureEpoch ||
+      current !== displayVersion ||
+      !warningSource()
+    )
+      throw screenCancelled;
+    warningCount = decodedFrames();
+    if (arg !== "warning-last") rememberWarningFrame();
+    else clearWarningReference();
+  }
   if (
     windowOnly &&
     display.getVideoTracks()[0]?.getSettings?.().displaySurface !== "window"
@@ -884,6 +1115,8 @@ sky.on("ui", async (name, data) => {
       break;
     case "cancel":
       captureEpoch++;
+      warningTrack = null;
+      clearWarningReference();
       pendingFrame?.finish();
       // Keep a ready stream for this voice session. A pending open belongs
       // to the cancelled command and must not hold up its replacement.

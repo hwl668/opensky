@@ -116,6 +116,7 @@ class ChatCompletions {
     const turn = pending?.controller ?? new AbortController();
     this.turn = turn;
     try {
+      const typed = !audio;
       if (audio && this.speech.recognize) {
         this.arm();
         this.status("Transcribing locally…");
@@ -155,6 +156,8 @@ class ChatCompletions {
         !audio &&
         this.history.at(-1)?.content !== interrupted &&
         conversation(text, this.history, this.preferences);
+      const watch =
+        typed && !dialogue ? this.warningWatch?.(text, turn.signal) : undefined;
       const messages = dialogue || [
         { role: "system", content: instructions + "\n" + this.preferences },
         ...this.history,
@@ -175,6 +178,7 @@ class ChatCompletions {
         if (i !== correctionRound) this.arm();
         if (!dialogue && i !== correctionRound) {
           this.status("Looking…");
+          watch?.check();
           const shot = await view.read(() => !turn.signal.aborted, box);
           if (turn.signal.aborted) return;
           const { image: url, hint, prompt: mode } = shot;
@@ -195,6 +199,7 @@ class ChatCompletions {
           turn.signal,
           AbortSignal.timeout(90000),
         ]);
+        watch?.sent();
         const res = await this.request(endpoint, {
           method: "POST",
           redirect: "error",
@@ -279,6 +284,7 @@ class ChatCompletions {
           });
           continue;
         }
+        watch?.validate(next.steps, others.length);
         box = next.box;
         const steps = view.forComparison(next.steps ?? []);
         const same = (before) => repeats(before, steps);

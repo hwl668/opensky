@@ -45,6 +45,12 @@ Opensky can click and type in apps with your desktop permissions. A model can mi
 
 If an AI behind an API key or your own server sends steps that Opensky can’t run, Opensky can send that same view to the same service once more to ask for a corrected plan.
 
+### Experimental export warnings
+
+The Windows source build has an opt-in timing experiment (`OPENSKY_WARNING_WAIT=1`). For the [typed export requests](PRODUCT.md#seeing-the-screen) it recognizes, a validated `wait` can bring the next screenshot forward. If the same gateway asks to wait again near the original deadline, a distinct change can bring one more screenshot forward. It may show content that would otherwise disappear between requests. The experiment creates no additional request, destination, permission or file. Model replies can differ with the picture and can change the number of later rounds.
+
+The renderer can keep one reference thumbnail of the shared monitor in memory (up to 384 pixels on the long side). It clears an unused reference after 1.8 seconds or on replacement, cancellation or release. A wait can consume it for a comparison lasting at most 370 ms. On a stalled first follow-up, the renderer can wait up to 72 ms for a new video frame. The renderer computes the bounds of a change locally and discards them within the comparison. Only a timing hint goes to the main process, which uses its regular full-frame capture for the next request. The thumbnails never go to the server or authorize input. Stop, a stale share, a changed target or a review invalidates the watch. No thumbnail survives as history. Other connections, voice, multiple monitors and window-only capture use the normal path. Windows still-image fallback retains the normal wait.
+
 ### Custom gateways
 
 Only connect to a server you trust to see your screen and suggest desktop actions. Use HTTPS for remote servers. HTTP works on `localhost`, `127.0.0.1` and `[::1]`. Since 0.9.0, HTTP also works for private network addresses (10.x, 172.16–31.x, 192.168.x, `.local` and IPv6 local addresses). Opensky warns you first, because others on a shared network could read your screenshots and key.

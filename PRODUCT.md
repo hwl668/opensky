@@ -527,6 +527,12 @@ Type `open browser https://example.org/` to open a site in its own window. Type 
 
 Your AI needs to see the screen to help with it. Opensky takes a picture of the shared screen when you ask for something and another after each batch of steps. Pictures are reduced to at most 1,440 pixels on the longest side.
 
+Windows source builds have an experiment for brief export warnings. It’s off by default. Set `OPENSKY_WARNING_WAIT=1` and type “Monitor this export and report errors.” or “帮我盯着导出进度，如果有报错就告诉我”. It needs a custom gateway, one shared monitor and a known foreground window. The gateway can answer or ask to wait. Other actions end the watch.
+
+During a wait, a new color, a small high-contrast gray badge or a larger panel can bring the next picture forward. If the gateway asks to wait again near the original deadline, another change can bring one more picture forward. Replies taking 350 ms or longer skip the initial check for that wait.
+
+A small icon can look like a warning. During the first 144 ms of a wait, Opensky can ignore one compact change and keep the usual screenshot time. A change already visible when the wait starts or a second change can still trigger an early picture. A stalled video can delay the first follow-up by up to 72 ms. Brief warnings can still be missed. Monitoring ends with the request.
+
 On Windows, a shared monitor can still show an earlier video frame just after a scroll. If Gemini Live saw rapid updates while listening, the first picture for a request can wait for two more video frames or 120 ms, whichever comes first. If the screen stays still, Opensky draws the current picture when the wait ends.
 
 On GNOME with Wayland, the latest picture can still show Opensky’s bar just after it hides. Opensky waits until the bar has gone from that spot, for up to 0.4 seconds. Otherwise its own bar could look like a change on your screen and pause the request.
